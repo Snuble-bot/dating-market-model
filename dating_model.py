@@ -11,6 +11,8 @@ from typing import Iterable
 
 VISIBLE_TRAITS = ("looks", "occupation", "social_class")
 HIDDEN_TRAITS = ("intellect", "humor", "values", "interests")
+TRAIT_VALUES = tuple(range(1, 11))
+TRAIT_PROBABILITY_WEIGHTS = (0.50, 0.625, 0.75, 0.875, 1.0, 1.0, 0.875, 0.75, 0.625, 0.50)
 DEFAULT_COST_MULTIPLIERS = [1.50, 1.00, 0.75, 0.50, 0.25, 0.10]
 DEFAULT_SEEDS = range(20)
 
@@ -23,6 +25,31 @@ def random_weights(rng: random.Random, n: int) -> list[float]:
     draws = [rng.expovariate(1.0) for _ in range(n)]
     total = sum(draws)
     return [x / total for x in draws]
+
+
+def draw_trait_values(rng: random.Random, n: int) -> list[int]:
+    return rng.choices(TRAIT_VALUES, weights=TRAIT_PROBABILITY_WEIGHTS, k=n)
+
+
+def normalize_trait(value: int | float) -> float:
+    return (value - 1.0) / 9.0
+
+
+def correlated_preference_weights(
+    rng: random.Random,
+    own_values: list[int],
+    self_correlation: float,
+) -> list[float]:
+    random_part = random_weights(rng, len(own_values))
+    own_part = [normalize_trait(value) + 0.10 for value in own_values]
+    own_total = sum(own_part)
+    own_part = [value / own_total for value in own_part]
+    blended = [
+        (1.0 - self_correlation) * random_weight + self_correlation * own_weight
+        for random_weight, own_weight in zip(random_part, own_part)
+    ]
+    total = sum(blended)
+    return [value / total for value in blended]
 
 
 def average_abs_distance(a: list[float], b: list[float]) -> float:
@@ -41,6 +68,7 @@ class ModelConfig:
     date_cost: float = 0.015
     reveal_benefit_scale: float = 0.055
     reveal_cost_multiplier: float = 1.0
+    preference_self_correlation: float = 0.25
     base_breakup_annual: float = 0.22
     stability_sensitivity: float = 4.0
     instability_sensitivity: float = 3.0
@@ -49,10 +77,10 @@ class ModelConfig:
 @dataclass
 class Agent:
     id: int
-    visible: list[float]
-    hidden: list[float]
+    visible: list[int]
+    hidden: list[int]
     visible_weights: list[float]
-    hidden_ideal: list[float]
+    hidden_weights: list[float]
     base_reveal_cost: float
     revealed: bool = False
     average_value: float = 0.5
@@ -63,19 +91,19 @@ class Agent:
     reveal_cost_paid: float = 0.0
 
     def visible_score(self, other: Agent) -> float:
-        return sum(w * v for w, v in zip(self.visible_weights, other.visible))
+        return sum(w * normalize_trait(v) for w, v in zip(self.visible_weights, other.visible))
 
-    def hidden_fit(self, other: Agent) -> float:
-        return 1.0 - average_abs_distance(self.hidden_ideal, other.hidden)
+    def hidden_score(self, other: Agent) -> float:
+        return sum(w * normalize_trait(v) for w, v in zip(self.hidden_weights, other.hidden))
 
     def true_value(self, other: Agent, config: ModelConfig) -> float:
         return (
             config.visible_weight * self.visible_score(other)
-            + config.hidden_weight * self.hidden_fit(other)
+            + config.hidden_weight * self.hidden_score(other)
         )
 
     def expected_value(self, other: Agent, config: ModelConfig) -> float:
-        hidden_expectation = self.hidden_fit(other) if other.revealed else 0.5
+        hidden_expectation = self.hidden_score(other) if other.revealed else 0.5
         return (
             config.visible_weight * self.visible_score(other)
             + config.hidden_weight * hidden_expectation
@@ -139,9 +167,8 @@ class DatingSimulation:
     def _make_agents(self) -> list[Agent]:
         agents = []
         for agent_id in range(self.config.n_agents):
-            visible = [self.rng.betavariate(2.0, 2.0) for _ in VISIBLE_TRAITS]
-            hidden = [self.rng.betavariate(2.0, 2.0) for _ in HIDDEN_TRAITS]
-            hidden_ideal = [self.rng.random() for _ in HIDDEN_TRAITS]
+            visible = draw_trait_values(self.rng, len(VISIBLE_TRAITS))
+            hidden = draw_trait_values(self.rng, len(HIDDEN_TRAITS))
 
             # Most people have costs above the default reveal benefit.
             base_reveal_cost = self.rng.lognormvariate(-2.45, 0.75)
@@ -151,8 +178,16 @@ class DatingSimulation:
                     id=agent_id,
                     visible=visible,
                     hidden=hidden,
-                    visible_weights=random_weights(self.rng, len(VISIBLE_TRAITS)),
-                    hidden_ideal=hidden_ideal,
+                    visible_weights=correlated_preference_weights(
+                        self.rng,
+                        visible,
+                        self.config.preference_self_correlation,
+                    ),
+                    hidden_weights=correlated_preference_weights(
+                        self.rng,
+                        hidden,
+                        self.config.preference_self_correlation,
+                    ),
                     base_reveal_cost=base_reveal_cost,
                 )
             )
@@ -169,8 +204,13 @@ class DatingSimulation:
 
     def _set_reveal_choices(self) -> None:
         for agent in self.agents:
-            distinctiveness = average_abs_distance(agent.hidden, [0.5] * len(agent.hidden)) * 2
-            visible_disadvantage = 1.0 - mean(agent.visible)
+            normalized_hidden = [normalize_trait(value) for value in agent.hidden]
+            normalized_visible = [normalize_trait(value) for value in agent.visible]
+            distinctiveness = average_abs_distance(
+                normalized_hidden,
+                [0.5] * len(normalized_hidden),
+            ) * 2
+            visible_disadvantage = 1.0 - mean(normalized_visible)
             expected_benefit = self.config.reveal_benefit_scale * (
                 0.55 + 0.30 * distinctiveness + 0.15 * visible_disadvantage
             )
